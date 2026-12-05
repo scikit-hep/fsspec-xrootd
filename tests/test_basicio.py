@@ -491,6 +491,53 @@ def test_cache_directory(localserver, clear_server, tmp_path):
         assert contents == TESTDATA1.encode("utf-8")
 
 
+def test_cache_write(localserver, clear_server):
+    remoteurl, localpath = localserver
+    with fsspec.open("simplecache::" + remoteurl + "/testfile.txt", "wb") as f:
+        f.write(TESTDATA1.encode("utf-8"))
+
+    with open(localpath + "/testfile.txt") as f:
+        assert f.read() == TESTDATA1
+
+
+def test_put_file(localserver, clear_server, tmp_path):
+    remoteurl, localpath = localserver
+    fs, _, (path,) = fsspec.get_fs_token_paths(remoteurl)
+    lpath = tmp_path / "testfile.txt"
+    rpath = path + "/Folder1/testfile.txt"
+
+    data = TESTDATA1.encode("utf-8") * 1000
+    lpath.write_bytes(data)
+    fs.put_file(str(lpath), rpath, chunk_size=1000)
+    with open(localpath + "/Folder1/testfile.txt", "rb") as f:
+        assert f.read() == data
+    assert fs.cat_file(rpath, 0, None) == data
+    assert fs.ls(path + "/Folder1")[0]["size"] == len(data)
+
+    lpath.write_bytes(TESTDATA2.encode("utf-8"))
+    fs.put_file(str(lpath), rpath)
+    assert fs.cat_file(rpath, 0, None) == TESTDATA2.encode("utf-8")
+    assert fs.ls(path + "/Folder1")[0]["size"] == len(TESTDATA2)
+
+    with pytest.raises(FileExistsError):
+        fs.put_file(str(lpath), rpath, mode="create")
+
+
+def test_put_directory(localserver, clear_server, tmp_path):
+    remoteurl, localpath = localserver
+    fs, _, (path,) = fsspec.get_fs_token_paths(remoteurl)
+    (tmp_path / "Folder1" / "Folder2").mkdir(parents=True)
+    (tmp_path / "Folder1" / "testfile1.txt").write_text(TESTDATA1)
+    (tmp_path / "Folder1" / "Folder2" / "testfile2.txt").write_text(TESTDATA2)
+
+    fs.put(str(tmp_path / "Folder1"), path + "/Folder1", recursive=True)
+
+    with open(localpath + "/Folder1/testfile1.txt") as f:
+        assert f.read() == TESTDATA1
+    with open(localpath + "/Folder1/Folder2/testfile2.txt") as f:
+        assert f.read() == TESTDATA2
+
+
 def test_close_while_reading(localserver, clear_server):
     remoteurl, localpath = localserver
     data = TESTDATA1 * int(1e8 / len(TESTDATA1))

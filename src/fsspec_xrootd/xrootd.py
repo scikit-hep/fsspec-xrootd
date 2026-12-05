@@ -17,6 +17,7 @@ from enum import IntEnum
 from typing import Any, Callable, TypeVar, cast
 
 from fsspec.asyn import AsyncFileSystem, _run_coros_in_chunks, sync, sync_wrapper
+from fsspec.callbacks import DEFAULT_CALLBACK, Callback
 from fsspec.exceptions import FSTimeoutError
 from fsspec.spec import AbstractBufferedFile
 from XRootD import client
@@ -651,6 +652,53 @@ class XRootDFileSystem(AsyncFileSystem):  # type: ignore[misc]
 
                 # Write the chunk to the local file
                 local_file.write(chunk)
+
+    async def _put_file(
+        self,
+        lpath: str,
+        rpath: str,
+        callback: Callback = DEFAULT_CALLBACK,
+        mode: str = "overwrite",
+        chunk_size: int = 262_144,
+        **kwargs: Any,
+    ) -> None:
+        if mode == "create" and await self._exists(rpath):
+            raise FileExistsError(rpath)
+        if os.path.isdir(lpath):
+            await self._makedirs(rpath, exist_ok=True)
+            return
+
+        remote_file = client.File()
+        status, _ = await _async_wrap(remote_file.open)(
+            self.unstrip_protocol(rpath),
+            OpenFlags.DELETE | OpenFlags.MAKEPATH,
+            timeout=self.timeout,
+        )
+        if not status.ok:
+            raise OSError(f"Remote file failed to open: {status.message}")
+
+        try:
+            with open(lpath, "rb") as local_file:
+                callback.set_size(os.fstat(local_file.fileno()).st_size)
+                offset = 0
+                while chunk := local_file.read(chunk_size):
+                    status, _ = await _async_wrap(remote_file.write)(
+                        chunk, offset, len(chunk), self.timeout
+                    )
+                    if not status.ok:
+                        raise OSError(f"Remote file failed to write: {status.message}")
+                    offset += len(chunk)
+                    callback.relative_update(len(chunk))
+        finally:
+            close_status, _ = await _async_wrap(remote_file.close)(self.timeout)
+        if not close_status.ok:
+            raise OSError(f"Remote file failed to close: {close_status.message}")
+
+        self.dircache.pop(rpath, None)
+        self.dircache.pop(self._parent(rpath), None)
+        await self._readonly_filehandle_cache._close(
+            self.unstrip_protocol(rpath), self.timeout
+        )
 
     @classmethod
     async def _get_max_chunk_info(cls, file: Any) -> tuple[int, int]:
