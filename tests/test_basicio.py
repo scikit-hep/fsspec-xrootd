@@ -7,6 +7,7 @@ import io
 import os
 import stat
 import time
+from uuid import uuid4
 
 import fsspec
 import pytest
@@ -54,6 +55,35 @@ def test_broken_server():
 def test_error_url_preserves_hash_in_filename(prefix):
     url = "root://localhost:12345//Folder/run#1.root"
     assert _url_for_error(prefix + url + "?sample=1") == url
+
+
+@pytest.mark.parametrize("separator", ["#", "?"])
+@pytest.mark.parametrize("prefix", ["", "root://localhost/", "root://localhost//"])
+def test_error_url_omits_userinfo(prefix, separator):
+    target = "localhost:12345//Folder/run@site#1.root"
+    if (
+        _url_for_error(
+            f"{prefix}root://{uuid4().hex}{separator}{uuid4().hex}@{target}?sample=1"
+        )
+        != f"root://{target}"
+    ):
+        pytest.fail("Expected only the XRootD endpoint and complete filename")
+
+
+@pytest.mark.parametrize("endpoint", ["", "[invalid", "localhost:invalid"])
+def test_error_url_invalid_endpoint(endpoint):
+    if (
+        _url_for_error(
+            f"root://{uuid4().hex}#{uuid4().hex}@{endpoint}//Folder/run.root"
+        )
+        != "<invalid URL>"
+    ):
+        pytest.fail("Malformed URL should be omitted")
+
+
+def test_error_url_ambiguous_query_without_path():
+    if _url_for_error(f"root://localhost?sample=x@{uuid4().hex}") != "<invalid URL>":
+        pytest.fail("Ambiguous query should be omitted")
 
 
 @pytest.mark.parametrize("operation", ["cat_file", "open", "locate", "info", "mv"])
