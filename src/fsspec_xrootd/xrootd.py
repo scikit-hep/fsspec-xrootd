@@ -38,14 +38,15 @@ class ErrorCodes(IntEnum):
 def _url_for_error(url: str) -> str:
     """Keep the endpoint and path, omitting user info and opaque parameters."""
     try:
-        parts = urlsplit(url)
+        # XRootD treats '#' as part of the filename.
+        parts = urlsplit(url, allow_fragments=False)
         # A fully qualified path may have been prefixed with the endpoint again.
         if parts.path.startswith("/root://"):
-            parts = urlsplit(parts.path[1:])
+            parts = urlsplit(parts.path[1:], allow_fragments=False)
     except ValueError:
         return "<invalid URL>"
     host = parts.netloc.rsplit("@", 1)[-1]
-    return parts._replace(netloc=host, query="", fragment="").geturl()
+    return parts._replace(netloc=host, query="").geturl()
 
 
 T = TypeVar("T")

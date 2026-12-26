@@ -15,6 +15,7 @@ from fsspec_xrootd.xrootd import (
     XRootDFile,
     XRootDFileSystem,
     _chunks_to_vectors,
+    _url_for_error,
     _vectors_to_chunks,
 )
 
@@ -47,6 +48,12 @@ def test_broken_server():
         with fsspec.open(url, "rt", timeout=5, locate_all_sources=False) as f:
             _ = f.read()
     assert url in str(exc.value)
+
+
+@pytest.mark.parametrize("prefix", ["", "root://localhost/"])
+def test_error_url_preserves_hash_in_filename(prefix):
+    url = "root://localhost:12345//Folder/run#1.root"
+    assert _url_for_error(prefix + url + "?sample=1") == url
 
 
 @pytest.mark.parametrize("operation", ["cat_file", "open", "locate", "info", "mv"])
