@@ -37,13 +37,19 @@ class ErrorCodes(IntEnum):
 
 def _url_for_error(url: str) -> str:
     """Keep the endpoint and path, omitting user info and opaque parameters."""
+    prefixes = ("root://", "roots://", "xroot://", "xroots://")
     while True:
-        # XRootD permits '#' and '?' in user info. Strip it before URL parsing.
         scheme, _, location = url.partition("://")
         authority, slash, path = location.partition("/")
-        if not slash and "?" in authority:
-            # Without a path, an '@' could belong to the query.
-            return "<invalid URL>"
+        if "?" in authority:
+            authority, _, query = authority.partition("?")
+            # XRootD also accepts '?' in user info. A later '@' makes it
+            # impossible to tell whether the apparent host is query data.
+            if "@" in query:
+                return "<invalid URL>"
+            # Any slash after the query delimiter belongs to the query.
+            slash = path = ""
+        # A literal '#' in user info would end the authority in urlsplit.
         host = authority.rpartition("@")[2]
         try:
             endpoint = urlsplit(f"{scheme}://{host}")
@@ -55,7 +61,7 @@ def _url_for_error(url: str) -> str:
 
         # A fully qualified path may have been prefixed with the endpoint again.
         nested = path.lstrip("/")
-        if not nested.startswith("root://"):
+        if not nested.lower().startswith(prefixes):
             # A literal '#' is part of an XRootD filename.
             return endpoint.geturl() + slash + path.partition("?")[0]
         url = nested

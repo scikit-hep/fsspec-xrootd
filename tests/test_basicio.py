@@ -61,13 +61,10 @@ def test_error_url_preserves_hash_in_filename(prefix):
 @pytest.mark.parametrize("prefix", ["", "root://localhost/", "root://localhost//"])
 def test_error_url_omits_userinfo(prefix, separator):
     target = "localhost:12345//Folder/run@site#1.root"
-    if (
-        _url_for_error(
-            f"{prefix}root://{uuid4().hex}{separator}{uuid4().hex}@{target}?sample=1"
-        )
-        != f"root://{target}"
-    ):
-        pytest.fail("Expected only the XRootD endpoint and complete filename")
+    # A '?' before the '@' could also start a query on a pathless URL.
+    expected = "<invalid URL>" if separator == "?" else f"root://{target}"
+    url = f"{prefix}root://{uuid4().hex}{separator}{uuid4().hex}@{target}?sample=1"
+    assert _url_for_error(url) == expected
 
 
 @pytest.mark.parametrize("endpoint", ["", "[invalid", "localhost:invalid"])
@@ -81,9 +78,21 @@ def test_error_url_invalid_endpoint(endpoint):
         pytest.fail("Malformed URL should be omitted")
 
 
-def test_error_url_ambiguous_query_without_path():
-    if _url_for_error(f"root://localhost?sample=x@{uuid4().hex}") != "<invalid URL>":
-        pytest.fail("Ambiguous query should be omitted")
+@pytest.mark.parametrize("suffix", ["", "/file", "//dir/file"])
+def test_error_url_ambiguous_query_without_path(suffix):
+    url = f"root://localhost?sample=x@{uuid4().hex}{suffix}"
+    assert _url_for_error(url) == "<invalid URL>"
+
+
+@pytest.mark.parametrize("query", ["sample=1", "sample=x/y", "sample=/root://other/"])
+def test_error_url_query_without_path(query):
+    assert _url_for_error(f"root://localhost?{query}") == "root://localhost"
+
+
+@pytest.mark.parametrize("scheme", ["ROOT", "roots", "xroot", "xroots"])
+def test_error_url_nested_endpoint(scheme):
+    url = f"root://gateway//{scheme}://reader@localhost//data#1.root?sample=1"
+    assert _url_for_error(url) == f"{scheme.lower()}://localhost//data#1.root"
 
 
 @pytest.mark.parametrize("operation", ["cat_file", "open", "locate", "info", "mv"])
