@@ -15,6 +15,7 @@ from collections.abc import Coroutine, Iterable
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import Any, Callable, TypeVar, cast
+from urllib.parse import urlsplit
 
 from fsspec.asyn import AsyncFileSystem, _run_coros_in_chunks, sync, sync_wrapper
 from fsspec.exceptions import FSTimeoutError
@@ -32,6 +33,38 @@ from XRootD.client.responses import HostList, XRootDStatus
 
 class ErrorCodes(IntEnum):
     INVALID_PATH = 400
+
+
+def _url_for_error(url: str) -> str:
+    """Keep the endpoint and path, omitting user info and opaque parameters."""
+    prefixes = ("root://", "roots://", "xroot://", "xroots://")
+    while True:
+        scheme, _, location = url.partition("://")
+        authority, slash, path = location.partition("/")
+        if "?" in authority:
+            authority, _, query = authority.partition("?")
+            # XRootD also accepts '?' in user info. A later '@' makes it
+            # impossible to tell whether the apparent host is query data.
+            if "@" in query:
+                return "<invalid URL>"
+            # Any slash after the query delimiter belongs to the query.
+            slash = path = ""
+        # A literal '#' in user info would end the authority in urlsplit.
+        host = authority.rpartition("@")[2]
+        try:
+            endpoint = urlsplit(f"{scheme}://{host}")
+            if not endpoint.hostname or endpoint.netloc != host:
+                return "<invalid URL>"
+            _ = endpoint.port  # Validate the port without adding a default.
+        except ValueError:
+            return "<invalid URL>"
+
+        # A fully qualified path may have been prefixed with the endpoint again.
+        nested = path.lstrip("/")
+        if not nested.lower().startswith(prefixes):
+            # A literal '#' is part of an XRootD filename.
+            return endpoint.geturl() + slash + path.partition("?")[0]
+        url = nested
 
 
 T = TypeVar("T")
@@ -182,7 +215,9 @@ class ReadonlyFileHandleCache:
         if item:
             status, _ = await _async_wrap(item.handle.close)(timeout=timeout)
             if not status.ok:
-                raise OSError(f"Failed to close file: {status.message}")
+                raise OSError(
+                    f"Failed to close file {_url_for_error(url)}: {status.message}"
+                )
 
     close = sync_wrapper(_close)
 
@@ -218,7 +253,9 @@ class ReadonlyFileHandleCache:
             timeout=timeout,
         )
         if not status.ok:
-            raise OSError(f"Failed to open file: {status.message}")
+            raise OSError(
+                f"Failed to open file {_url_for_error(url)}: {status.message}"
+            )
         self._cache[url] = _CacheItem(accessed=time.monotonic(), handle=handle)
         await self._prune_cache(timeout)
         return handle
@@ -418,6 +455,15 @@ class XRootDFileSystem(AsyncFileSystem):  # type: ignore[misc]
             return name
         return prefix + name
 
+    def _path_for_error(self, path: str) -> str:
+        if not path.startswith(f"{self.protocol}://"):
+            path = self.unstrip_protocol(path)
+        return _url_for_error(path)
+
+    def _path_error(self, path: str, operation: str, status: XRootDStatus) -> OSError:
+        url = self._path_for_error(path)
+        return OSError(f"Failed to {operation} {url}: {status.message}")
+
     async def _mkdir(
         self, path: str, create_parents: bool = True, **kwargs: Any
     ) -> None:
@@ -430,19 +476,19 @@ class XRootDFileSystem(AsyncFileSystem):  # type: ignore[misc]
                 path, timeout=self.timeout
             )
         if not status.ok:
-            raise OSError(f"Directory not made properly: {status.message}")
+            raise self._path_error(path, "create directory", status)
 
     async def _makedirs(self, path: str, exist_ok: bool = False) -> None:
         if not exist_ok:
             if await self._exists(path):
                 raise OSError(
-                    "Location already exists and exist_ok arg was set to false"
+                    f"Location {self._path_for_error(path)} already exists (exist_ok=False)"
                 )
         status, _ = await _async_wrap(self._myclient.mkdir)(
             path, MkDirFlags.MAKEPATH, timeout=self.timeout
         )
         if not status.ok and not (status.code == ErrorCodes.INVALID_PATH and exist_ok):
-            raise OSError(f"Directory not made properly: {status.message}")
+            raise self._path_error(path, "create directory", status)
 
     def mv(
         self,
@@ -455,7 +501,10 @@ class XRootDFileSystem(AsyncFileSystem):  # type: ignore[misc]
         """Move a file or directory using the native XRootD client."""
         status, _ = self._myclient.mv(path1, path2, timeout=self.timeout)
         if not status.ok:
-            raise OSError(f"Move operation failed: {status.message}")
+            raise OSError(
+                f"Failed to move {self._path_for_error(path1)} to "
+                f"{self._path_for_error(path2)}: {status.message}"
+            )
         self.invalidate_cache(os.path.dirname(path1))
         self.invalidate_cache(os.path.dirname(path2))
 
@@ -479,14 +528,14 @@ class XRootDFileSystem(AsyncFileSystem):  # type: ignore[misc]
     async def _rmdir(self, path: str) -> None:
         status, _ = await _async_wrap(self._myclient.rmdir)(path, self.timeout)
         if not status.ok:
-            raise OSError(f"Directory not removed properly: {status.message}")
+            raise self._path_error(path, "remove directory", status)
 
     rmdir = sync_wrapper(_rmdir)
 
     async def _rm_file(self, path: str, **kwargs: Any) -> None:
         status, _ = await _async_wrap(self._myclient.rm)(path, self.timeout)
         if not status.ok:
-            raise OSError(f"File not removed properly: {status.message}")
+            raise self._path_error(path, "remove file", status)
 
     async def _touch(self, path: str, truncate: bool = False, **kwargs: Any) -> None:
         if truncate or not await self._exists(path):
@@ -495,7 +544,7 @@ class XRootDFileSystem(AsyncFileSystem):  # type: ignore[misc]
             status, _ = await _async_wrap(f.open)(remote_path, OpenFlags.DELETE)
             await _async_wrap(f.close)()
             if not status.ok:
-                raise OSError(f"File not touched properly: {status.message}")
+                raise self._path_error(path, "touch file", status)
         else:
             len = await self._info(path)
             status, _ = await _async_wrap(self._myclient.truncate)(
@@ -504,7 +553,7 @@ class XRootDFileSystem(AsyncFileSystem):  # type: ignore[misc]
                 timeout=self.timeout,
             )
             if not status.ok:
-                raise OSError(f"File not touched properly: {status.message}")
+                raise self._path_error(path, "touch file", status)
 
     touch = sync_wrapper(_touch)
 
@@ -512,7 +561,7 @@ class XRootDFileSystem(AsyncFileSystem):  # type: ignore[misc]
         """Change file permissions (POSIX mode integer)."""
         status, _ = await _async_wrap(self._myclient.chmod)(path, mode, self.timeout)
         if not status.ok:
-            raise OSError(f"chmod failed: {status.message}")
+            raise self._path_error(path, "chmod", status)
 
     chmod = sync_wrapper(_chmod)
 
@@ -532,11 +581,13 @@ class XRootDFileSystem(AsyncFileSystem):  # type: ignore[misc]
             QueryCode.CHECKSUM, path, self.timeout
         )
         if not status.ok:
-            raise OSError(f"Checksum query failed: {status.message}")
+            raise self._path_error(path, "query checksum for", status)
         text = response.decode() if isinstance(response, bytes) else response
         parts = text.strip("\x00").strip().split()
         if len(parts) < 2:
-            raise OSError(f"Unexpected checksum response: {text!r}")
+            raise OSError(
+                f"Unexpected checksum response for {self._path_for_error(path)}: {text!r}"
+            )
         return parts[0], parts[1]
 
     checksum = sync_wrapper(_checksum)
@@ -549,7 +600,7 @@ class XRootDFileSystem(AsyncFileSystem):  # type: ignore[misc]
             if status.code == ErrorCodes.INVALID_PATH:
                 return False
             elif not status.ok:
-                raise OSError(f"status check failed with message: {status.message}")
+                raise self._path_error(path, "check status of", status)
             return True
 
     async def _info(self, path: str, **kwargs: Any) -> dict[str, Any]:
@@ -560,11 +611,11 @@ class XRootDFileSystem(AsyncFileSystem):  # type: ignore[misc]
                 if item["name"] == path:
                     # Return the full cached entry (including mtime/mode if present).
                     return cast(dict[str, Any], item)
-            raise OSError("_ls_from_cache() failed to function")
+            raise OSError(f"_ls_from_cache() failed for {self._path_for_error(path)}")
         else:
             status, deet = await _async_wrap(self._myclient.stat)(path, self.timeout)
             if not status.ok:
-                raise OSError(f"File stat request failed: {status.message}")
+                raise self._path_error(path, "stat", status)
             return _statinfo_to_info(path, deet)
 
     async def _ls(self, path: str, detail: bool = True, **kwargs: Any) -> list[Any]:
@@ -593,9 +644,7 @@ class XRootDFileSystem(AsyncFileSystem):  # type: ignore[misc]
                         if detail
                         else [os.path.basename(info["name"].rstrip("/"))]
                     )
-                raise OSError(
-                    f"Server failed to provide directory info: {status.message}"
-                )
+                raise self._path_error(path, "list directory", status)
             for item in deets:
                 listing.append(_statinfo_to_info(path + "/" + item.name, item.statinfo))
             self.dircache[path] = listing
@@ -621,7 +670,7 @@ class XRootDFileSystem(AsyncFileSystem):  # type: ignore[misc]
             self.timeout,
         )
         if not status.ok:
-            raise OSError(f"Bytes failed to read from open file: {status.message}")
+            raise self._path_error(path, "read file", status)
         return data
 
     async def _get_file(
@@ -643,7 +692,7 @@ class XRootDFileSystem(AsyncFileSystem):  # type: ignore[misc]
                 start += chunk_size
 
                 if not status.ok:
-                    raise OSError(f"Remote file failed to read: {status.message}")
+                    raise self._path_error(rpath, "read file", status)
 
                 # Break if there is no more content
                 if not chunk:
@@ -678,13 +727,14 @@ class XRootDFileSystem(AsyncFileSystem):  # type: ignore[misc]
             )
             if not status.ok:
                 raise OSError(
-                    f"Server query for vector read info failed: {status.message}"
+                    f"Failed to query vector read limits at {_url_for_error(data_server)}: "
+                    f"{status.message}"
                 )
             try:
                 max_num_chunks, max_chunk_size = map(int, result.split(b"\n", 1))
             except ValueError:
                 raise OSError(
-                    f"Server query for vector read info failed: could not parse {result!r}"
+                    f"Invalid vector read limits from {_url_for_error(data_server)}: {result!r}"
                 ) from None
             cls._dataserver_info_cache[data_server] = {
                 "max_num_chunks": max_num_chunks,
@@ -726,7 +776,7 @@ class XRootDFileSystem(AsyncFileSystem):  # type: ignore[misc]
         result_bufs = []
         for status, buffers in results:
             if not status.ok:
-                raise OSError(f"File did not vector_read properly: {status.message}")
+                raise self._path_error(path, "vector read file", status)
             result_bufs.append(buffers)
         deets = _vectors_to_chunks(chunks, result_bufs)
 
@@ -913,7 +963,7 @@ class XRootDFile(AbstractBufferedFile):  # type: ignore[misc]
         # If above loop cannot find source OR locate_all_sources is off and we
         # could not read file initially, end up here
         if not status.ok:
-            raise OSError(f"File did not open properly: {status.message}")
+            raise fs._path_error(path, "open file", status)
 
         self.metaOffset = 0
         if "a" in mode:
@@ -996,7 +1046,7 @@ class XRootDFile(AbstractBufferedFile):  # type: ignore[misc]
         # not exist in the Python bindings. However, MAKEPATH has the same value
         status, loc = myclient.locate(logical_filename, client.flags.OpenFlags.MAKEPATH)
         if loc is None:
-            raise OSError("XRootD error: " + status.message)
+            raise self.fs._path_error(logical_filename, "locate file", status)
         hosts = []
         for r in loc:
             if len(r.address.split(":")) > 1:
@@ -1014,12 +1064,10 @@ class XRootDFile(AbstractBufferedFile):  # type: ignore[misc]
                     f"Host {clean_address} not in valid_sources {self.fs.valid_sources}"
                 )
         if len(hosts) == 0:
-            err_msg = f"XRootD error: No hosts for file {logical_filename} found using XRootD server {self.fs.storage_options['hostid']}"
-            if len(self.fs.valid_sources) > 0:
-                vld_src_msg = f" and valid sources {self.fs.valid_sources}"
-                raise OSError(err_msg + vld_src_msg)
-            else:
-                raise OSError(err_msg)
+            err_msg = f"XRootD error: No hosts for file {self.fs._path_for_error(logical_filename)}"
+            if self.fs.valid_sources:
+                err_msg += f" matching valid sources {self.fs.valid_sources}"
+            raise OSError(err_msg)
         return hosts
 
     def _fetch_range(self, start: int, end: int) -> Any:
@@ -1027,7 +1075,7 @@ class XRootDFile(AbstractBufferedFile):  # type: ignore[misc]
             self.metaOffset + start, self.metaOffset + end - start, timeout=self.timeout
         )
         if not status.ok:
-            raise OSError(f"File did not read properly: {status.message}")
+            raise self.fs._path_error(self.path, "read file", status)
         return data
 
     def _upload_chunk(self, final: bool = False) -> Any:
@@ -1038,7 +1086,7 @@ class XRootDFile(AbstractBufferedFile):  # type: ignore[misc]
             timeout=self.timeout,
         )
         if not status.ok:
-            raise OSError(f"File did not write properly: {status.message}")
+            raise self.fs._path_error(self.path, "write file", status)
         return status.ok
 
     def close(self) -> None:
@@ -1057,7 +1105,7 @@ class XRootDFile(AbstractBufferedFile):  # type: ignore[misc]
                 self.fs.invalidate_cache(self.fs._parent(self.path))
         status, _n = self._myFile.close(timeout=self.timeout)
         if not status.ok:
-            raise OSError(f"File did not close properly: {status.message}")
+            raise self.fs._path_error(self.path, "close file", status)
         self.closed = True
 
     def seek(self, loc: int, whence: int = 0) -> int:
@@ -1110,7 +1158,7 @@ class XRootDFile(AbstractBufferedFile):  # type: ignore[misc]
         self.loc += len(data)
         self.size = max(self.size, self.loc)
         if not status.ok:
-            raise OSError(f"File did not write properly: {status.message}")
+            raise self.fs._path_error(self.path, "write file", status)
         return len(data)
 
     def read(self, length: int = -1) -> bytes:

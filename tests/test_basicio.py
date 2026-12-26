@@ -7,6 +7,7 @@ import io
 import os
 import stat
 import time
+from uuid import uuid4
 
 import fsspec
 import pytest
@@ -15,6 +16,7 @@ from fsspec_xrootd.xrootd import (
     XRootDFile,
     XRootDFileSystem,
     _chunks_to_vectors,
+    _url_for_error,
     _vectors_to_chunks,
 )
 
@@ -41,10 +43,91 @@ def test_async_impl():
 
 
 def test_broken_server():
-    with pytest.raises(OSError):
+    url = "root://localhost:12345//Folder/missing.root"
+    with pytest.raises(OSError) as exc:
         # try to connect on the wrong port should fail
-        with fsspec.open("root://localhost:12345/", "rt", timeout=5) as f:
+        with fsspec.open(url, "rt", timeout=5, locate_all_sources=False) as f:
             _ = f.read()
+    assert url in str(exc.value)
+
+
+@pytest.mark.parametrize("prefix", ["", "root://localhost/"])
+def test_error_url_preserves_hash_in_filename(prefix):
+    url = "root://localhost:12345//Folder/run#1.root"
+    assert _url_for_error(prefix + url + "?sample=1") == url
+
+
+@pytest.mark.parametrize("separator", ["#", "?"])
+@pytest.mark.parametrize("prefix", ["", "root://localhost/", "root://localhost//"])
+def test_error_url_omits_userinfo(prefix, separator):
+    target = "localhost:12345//Folder/run@site#1.root"
+    # A '?' before the '@' could also start a query on a pathless URL.
+    expected = "<invalid URL>" if separator == "?" else f"root://{target}"
+    url = f"{prefix}root://{uuid4().hex}{separator}{uuid4().hex}@{target}?sample=1"
+    assert _url_for_error(url) == expected
+
+
+@pytest.mark.parametrize("endpoint", ["", "[invalid", "localhost:invalid"])
+def test_error_url_invalid_endpoint(endpoint):
+    if (
+        _url_for_error(
+            f"root://{uuid4().hex}#{uuid4().hex}@{endpoint}//Folder/run.root"
+        )
+        != "<invalid URL>"
+    ):
+        pytest.fail("Malformed URL should be omitted")
+
+
+@pytest.mark.parametrize("suffix", ["", "/file", "//dir/file"])
+def test_error_url_ambiguous_query_without_path(suffix):
+    url = f"root://localhost?sample=x@{uuid4().hex}{suffix}"
+    assert _url_for_error(url) == "<invalid URL>"
+
+
+@pytest.mark.parametrize("query", ["sample=1", "sample=x/y", "sample=/root://other/"])
+def test_error_url_query_without_path(query):
+    assert _url_for_error(f"root://localhost?{query}") == "root://localhost"
+
+
+@pytest.mark.parametrize("scheme", ["ROOT", "roots", "xroot", "xroots"])
+def test_error_url_nested_endpoint(scheme):
+    url = f"root://gateway//{scheme}://reader@localhost//data#1.root?sample=1"
+    assert _url_for_error(url) == f"{scheme.lower()}://localhost//data#1.root"
+
+
+@pytest.mark.parametrize("operation", ["cat_file", "open", "locate", "info", "mv"])
+def test_missing_file_error(localserver, clear_server, operation):
+    remoteurl, _ = localserver
+    url = remoteurl + "/missing.root"
+    fs = XRootDFileSystem("reader@localhost", locate_all_sources=operation == "locate")
+    path = fs._strip_protocol(url + "?sample=one")
+    with pytest.raises(OSError) as exc:
+        if operation == "cat_file":
+            fs.cat_file(path, 0, 4)
+        elif operation == "info":
+            fs.info(path)
+        elif operation == "mv":
+            fs.mv(path, "/Folder/target.root?sample=two")
+        else:
+            fs.open(path, "rb")
+    message = str(exc.value)
+    assert url in message
+    assert "reader@" not in message
+    assert "sample=" not in message
+    if operation == "mv":
+        assert remoteurl + "/target.root" in message
+
+
+def test_no_valid_sources_error(localserver, clear_server):
+    remoteurl, localpath = localserver
+    with open(localpath + "/present.root", "w") as f:
+        f.write(TESTDATA1)
+    fs = XRootDFileSystem("localhost", valid_sources=["other.invalid"])
+    path = fs._strip_protocol(remoteurl + "/present.root")
+    with fs.open(path, "rb") as source, pytest.raises(OSError, match="No hosts") as exc:
+        source._locate_sources(path)
+    assert remoteurl + "/present.root" in str(exc.value)
+    assert "other.invalid" in str(exc.value)
 
 
 def test_path_parsing():
