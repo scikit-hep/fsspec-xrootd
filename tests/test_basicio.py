@@ -41,10 +41,47 @@ def test_async_impl():
 
 
 def test_broken_server():
-    with pytest.raises(OSError):
+    url = "root://localhost:12345//Folder/missing.root"
+    with pytest.raises(OSError) as exc:
         # try to connect on the wrong port should fail
-        with fsspec.open("root://localhost:12345/", "rt", timeout=5) as f:
+        with fsspec.open(url, "rt", timeout=5, locate_all_sources=False) as f:
             _ = f.read()
+    assert url in str(exc.value)
+
+
+@pytest.mark.parametrize("operation", ["cat_file", "open", "locate", "info", "mv"])
+def test_missing_file_error(localserver, clear_server, operation):
+    remoteurl, _ = localserver
+    url = remoteurl + "/missing.root"
+    fs = XRootDFileSystem("reader@localhost", locate_all_sources=operation == "locate")
+    path = fs._strip_protocol(url + "?sample=one")
+    with pytest.raises(OSError) as exc:
+        if operation == "cat_file":
+            fs.cat_file(path, 0, 4)
+        elif operation == "info":
+            fs.info(path)
+        elif operation == "mv":
+            fs.mv(path, "/Folder/target.root?sample=two")
+        else:
+            fs.open(path, "rb")
+    message = str(exc.value)
+    assert url in message
+    assert "reader@" not in message
+    assert "sample=" not in message
+    if operation == "mv":
+        assert remoteurl + "/target.root" in message
+
+
+def test_no_valid_sources_error(localserver, clear_server):
+    remoteurl, localpath = localserver
+    with open(localpath + "/present.root", "w") as f:
+        f.write(TESTDATA1)
+    fs = XRootDFileSystem("localhost", valid_sources=["other.invalid"])
+    path = fs._strip_protocol(remoteurl + "/present.root")
+    with fs.open(path, "rb") as source, pytest.raises(OSError, match="No hosts") as exc:
+        source._locate_sources(path)
+    assert remoteurl + "/present.root" in str(exc.value)
+    assert "other.invalid" in str(exc.value)
 
 
 def test_path_parsing():
